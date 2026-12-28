@@ -4,19 +4,22 @@
 --daemon only gets it ready, so that it opens at once. Typing searches, the
 arrows move, Enter opens and Esc closes; the right button on an application
 pins it to Home. Needs Python's GObject introspection and GTK 3, and X11."""
-import gettext, json, os, re, shutil, sys, unicodedata
+import gettext, json, os, re, shutil, subprocess, sys, unicodedata
 from urllib.parse import quote_plus
 
 os.environ.setdefault("GTK_OVERLAY_SCROLLING", "1")
 NO_DESKTOP = "XDG_CURRENT_DESKTOP" not in os.environ
 if NO_DESKTOP:                       # so the settings marked "only in XFCE" are listed
     os.environ["XDG_CURRENT_DESKTOP"] = "XFCE"
+# on Wayland the menu goes through Xwayland; what it starts need not
+THROUGH_X11 = os.environ.get("GDK_BACKEND") == "x11" and bool(os.environ.get("WAYLAND_DISPLAY"))
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 sys.path.insert(0, "@pkgdatadir@")
+from lumen_busy import Spin, apart, pressed
 from lumen_theme import theme
 
 _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
@@ -31,6 +34,7 @@ CONF = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state") + "/lumen-start.json"
 COLS, WIDTH, HEIGHT = 5, 740, 620
 PAGE_MS, LAUNCH_MS = 240, 170       # how long a page takes to come in, and a launched application to leap
+HAND_MS = 3000      # how long the menu waits for lumen-power's window
 CATS = [(N_("Games"), "applications-games", {"Game"}),
         (N_("Internet"), "applications-internet", {"Network"}),
         (N_("Multimedia"), "applications-multimedia", {"AudioVideo", "Audio", "Video"}),
@@ -57,11 +61,11 @@ def lock():
     return ["xdg-screensaver", "lock"]
 
 
-# label, icon, command, asks first
-SESSION = [(N_("Lock"), "system-lock-screen-symbolic", lock(), False),
-           (N_("Log out"), "system-log-out-symbolic", ["lumen-wm", "--exit"], True),
-           (N_("Restart"), "system-reboot-symbolic", ["systemctl", "reboot"], True),
-           (N_("Shut down"), "system-shutdown-symbolic", ["systemctl", "poweroff"], True)]
+# label, icon, command, and what lumen-power calls it, for what asks first
+SESSION = [(N_("Lock"), "system-lock-screen-symbolic", lock(), None),
+           (N_("Log out"), "system-log-out-symbolic", ["lumen-wm", "--exit"], "logout"),
+           (N_("Restart"), "system-reboot-symbolic", ["systemctl", "reboot"], "reboot"),
+           (N_("Shut down"), "system-shutdown-symbolic", ["systemctl", "poweroff"], "poweroff")]
 
 
 def plain(s):
@@ -72,8 +76,8 @@ def plain(s):
 CSS = """
 window.start { background: transparent; }
 .start .box { background: %(bg)s; color: %(fg)s; border: 1px solid %(border)s; }
-window.start.translucent .box { background: alpha(%(bg)s,.75); border-radius: 16px; }
-.start label { color: %(fg)s; text-shadow: none; transition: color 180ms ease; }
+window.start.translucent .box { background: alpha(%(bg)s,%(glass)s); border-radius: 16px; }
+.start label { color: %(fg)s; text-shadow: %(shade)s; transition: color 180ms ease; }
 .start entry { background: alpha(%(fg)s,.07); color: %(fg)s; caret-color: %(accent)s; border: 1px solid transparent;
   border-radius: 12px; padding: 9px 12px; font-size: 115%%; box-shadow: none;
   transition: background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease; }
@@ -85,12 +89,12 @@ window.start.translucent .box { background: alpha(%(bg)s,.75); border-radius: 16
   -gtk-icon-shadow: none; outline: none;
   transition: background-color 180ms ease, color 180ms ease, padding 200ms cubic-bezier(.2,.8,.2,1); }
 .start button:hover { background: alpha(%(fg)s,.09); }
-.start button:active { background: alpha(%(fg)s,.18); }
 .start .side button:hover { padding-left: 16px; padding-right: 4px; }
-.start .side button.on, .start .side button.on:hover, .start button.ask { background: %(accent)s; }
-.start button.on label, .start button.ask label, .start button.on image, .start button.ask image { color: %(on)s; }
+.start .side button.on, .start .side button.on:hover, .start button.ask { background-color: %(accent)s; }
+.start button.on label, .start button.ask label, .start button.on image, .start button.ask image, .start button.ask spinner { color: %(on)s; text-shadow: none;
+  -gtk-icon-shadow: none; }
 /* icons grow under the pointer or the selection, and give way when pressed */
-.start image { transition: -gtk-icon-transform 240ms cubic-bezier(.2,.9,.3,1.4), color 180ms ease; }
+.start image { -gtk-icon-shadow: %(shade)s; transition: -gtk-icon-transform 240ms cubic-bezier(.2,.9,.3,1.4), color 180ms ease; }
 .start button:hover image { -gtk-icon-transform: scale(1.2); }
 .start button:active image { -gtk-icon-transform: scale(.88); }
 .start flowboxchild:hover image, .start flowboxchild:selected image { -gtk-icon-transform: scale(1.16); }
@@ -113,7 +117,8 @@ window.start.translucent .box { background: alpha(%(bg)s,.75); border-radius: 16
 .start row:hover { padding-left: 18px; padding-right: 6px; }
 .start flowboxchild:hover, .start row:hover { background: alpha(%(fg)s,.09); }
 .start flowboxchild:selected, .start row:selected { background: %(accent)s; }
-.start flowboxchild:selected label, .start row:selected label { color: %(on)s; }
+.start flowboxchild:selected label, .start row:selected label { color: %(on)s; text-shadow: none; }
+.start flowboxchild:selected image, .start row:selected image { -gtk-icon-shadow: none; }
 """
 
 
@@ -356,14 +361,14 @@ class Start(Gtk.Application):
             pass
         name = GLib.get_real_name()
         foot.pack_start(Gtk.Label(label=name if name and name != "Unknown" else GLib.get_user_name()), False, False, 4)
-        self.ask = None
-        for label, icon, cmd, sure in reversed(SESSION):
-            foot.pack_end(self.session_button(label, icon, cmd, sure), False, False, 0)
+        self.ask = self.busy = None
+        for label, icon, cmd, action in reversed(SESSION):
+            foot.pack_end(self.session_button(label, icon, cmd, action), False, False, 0)
         box.pack_end(foot, False, False, 0)
         self.frame.show_all()
         self.side_buttons = {}
 
-    def session_button(self, label, icon, cmd, sure):
+    def session_button(self, label, icon, cmd, action):
         b = Gtk.Button(tooltip_text=_(label))
         row = Gtk.Box()
         row.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON), False, False, 0)
@@ -373,16 +378,56 @@ class Start(Gtk.Application):
         b.add(row)
 
         def click(__):
-            if sure and self.ask is not b:
+            if self.busy:
+                return
+            if action and self.ask is not b:
                 self.unask()
                 self.ask, self.ask_text = b, text
                 b.get_style_context().add_class("ask")
                 text.set_reveal_child(True)
                 return
-            self.close()
-            self.run(cmd)
+            if action:
+                self.hand_over(b, cmd, action)
+            else:
+                self.close()
+                self.run(cmd)
         b.connect("clicked", click)
         return b
+
+    def hand_over(self, button, cmd, action):
+        """lumen-power does it, in a window that tells how it goes. The button spins until that one takes the focus,
+        which closes the menu."""
+        try:
+            pid, *__ = GLib.spawn_async(["lumen-power", "--do", action], flags=GLib.SpawnFlags.SEARCH_PATH |
+                                        GLib.SpawnFlags.DO_NOT_REAP_CHILD)
+        except GLib.Error:          # it is not installed
+            self.close()
+            self.finish(cmd)
+            return
+        spin = self.busy = Spin(button)
+
+        def close():
+            if self.busy is spin:
+                self.close()
+            return False
+
+        def ended(pid, status):
+            GLib.spawn_close_pid(pid)
+            close()
+            code = os.waitstatus_to_exitcode(status)
+            if code == 2:           # one from before --do
+                self.finish(cmd)
+            elif code > 0:
+                self.complain("lumen-power", _("It ended with %d") % code)
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, ended)
+        GLib.timeout_add(HAND_MS, close)
+
+    def finish(self, cmd):
+        """Runs what ends the session, and tells if it could not."""
+        def done(r, error):
+            if error or r.returncode:
+                self.complain(cmd[0], str(error or r.stderr.decode(errors="replace").strip()))
+        apart(lambda: subprocess.run(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE), done)
 
     def unask(self):
         if self.ask:
@@ -391,7 +436,7 @@ class Start(Gtk.Application):
             self.ask = None
 
     def open(self):
-        self.css.load_from_data((CSS % theme()).encode())
+        self.css.load_from_data((CSS % theme() + pressed(".start")).encode())
         self.view = "Home"
         self.leaving = False
         self.entry.set_text("")
@@ -427,6 +472,9 @@ class Start(Gtk.Application):
 
     def close(self):
         self.win.hide()
+        if self.busy:
+            self.busy.stop()
+            self.busy = None
 
     def active(self, win, __):
         """Another window took the focus: close, unless it is our own menu's."""
@@ -753,6 +801,8 @@ class Start(Gtk.Application):
             ctx.unsetenv("XDG_CURRENT_DESKTOP")
         for v in ("LUMEN_SHELF_X", "LUMEN_SHELF_Y", "GTK_OVERLAY_SCROLLING"):
             ctx.unsetenv(v)
+        if THROUGH_X11:
+            ctx.unsetenv("GDK_BACKEND")
         return ctx
 
     def launch(self, app):

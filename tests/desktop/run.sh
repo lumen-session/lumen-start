@@ -56,7 +56,7 @@ cat >"$XDG_DATA_HOME/applications/zz-probe.desktop" <<END
 [Desktop Entry]
 Type=Application
 Name=Zzprobe
-Exec=touch $WORK/launched
+Exec=sh -c "env >$WORK/launched.new; mv $WORK/launched.new $WORK/launched"
 END
 cat >"$WORK/bin/nitrogen" <<END
 #!/bin/sh
@@ -71,7 +71,15 @@ case "$*" in
 *artist*) echo "Somebody" ;;
 esac
 END
+for c in systemctl lumen-power; do      # nothing here may turn the machine off
+    cat >"$WORK/bin/$c" <<END
+#!/bin/sh
+echo "$c \$*" >>$WORK/calls
+[ $c = systemctl ] || { sleep 1; [ ! -e $WORK/old ] || exit 2; }
+END
+done
 chmod +x "$WORK"/bin/*
+for c in systemctl lumen-power; do [ "$(command -v $c)" = "$WORK/bin/$c" ] || exit 1; done
 cat >"$XDG_CONFIG_HOME/lumen/rc.xml" <<'END'
 <?xml version="1.0"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
@@ -100,6 +108,38 @@ until_ no_menu; ok $? "and closes the menu"
 lumen-start 2>>"$WORK/log"; until_ menu
 lumen-start 2>>"$WORK/log"
 until_ no_menu; ok $? "another call closes it"
+
+# Shut down, the last button of the foot: it asks, and then hands over to lumen-power
+shut_down() {
+    lumen-start 2>>"$WORK/log"; until_ menu; sleep 1
+    eval "$(xdotool search --onlyvisible --name '^Menú de inicio$' getwindowgeometry --shell)"
+    xdotool mousemove $((X + WIDTH - 32)) $((Y + HEIGHT - 28)) sleep 0.3 click 1; sleep 0.6
+    [ -e "$WORK/calls" ] && return 1
+    look over; xdotool mousedown 1; sleep 0.5; look down; xdotool mouseup 1
+}
+look() { ! command -v import >/dev/null || import -silent -window root "ppm:$WORK/$1"; }
+shut_down; ok $? "Shut down asks first"
+if [ -e "$WORK/over" ]; then ! cmp -s "$WORK/over" "$WORK/down"; ok $? "and looks pressed while it is"
+else ok 0 "and looks pressed while it is # SKIP no import"; fi
+until_ grep -qs '^lumen-power --do poweroff' "$WORK/calls"; ok $? "then lumen-power does it"
+sleep 0.4; menu; ok $? "and the menu stays until that shows"
+until_ no_menu; ok $? "but not after it"
+sleep 0.5; ! grep -q '^systemctl' "$WORK/calls"; ok $? "nor does it itself"
+touch "$WORK/old"; rm "$WORK/calls"; shut_down
+until_ grep -qs '^systemctl poweroff' "$WORK/calls"; ok $? "with a lumen-power that can't, it does"
+until_ no_menu
+
+# on Wayland the menu itself goes through Xwayland, but not what it starts
+pkill -P $$ -f 'lumen-start --daemon'; rm -f "$WORK/launched"
+export GDK_BACKEND=x11 WAYLAND_DISPLAY=none-such
+lumen-start --daemon >>"$WORK/log" 2>&1 &
+sleep 2
+lumen-start 2>>"$WORK/log"; until_ menu; sleep 0.5
+xdotool type --delay 60 zzprobe; sleep 0.5; xdotool key Return
+until_ test -e "$WORK/launched"; ok $? "with GDK_BACKEND=x11 on Wayland it starts it too"
+! grep -q '^GDK_BACKEND=' "$WORK/launched"; ok $? "which is free to use Wayland"
+unset GDK_BACKEND WAYLAND_DISPLAY
+
 ! grep -E 'Traceback|Error|theme:' "$WORK/log"; ok $? "with nothing to complain about"
 
 echo "1..$n"
