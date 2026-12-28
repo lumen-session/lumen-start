@@ -166,3 +166,8 @@ msgstr "Carpeta personal"
 #: desktop/lumen_files_dialogs.py.in
 msgid "Unknown"
 msgstr "Desconocido"
+
+#: src/lumen-start.py.in
+#, python-format
+msgid "It ended with %d"
+msgstr "Terminó con %d"
